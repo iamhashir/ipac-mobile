@@ -650,7 +650,9 @@ const OrderItemsSection: React.FC<OrderItemsSectionProps> = ({
     const { data: catalogItems, error } = await db.getItemCatalogByNumber(
       clientId,
       itemNumber,
-      orderId
+      orderId,
+      destination,
+      isStandardBox ? true : null
     );
 
 
@@ -682,7 +684,9 @@ const OrderItemsSection: React.FC<OrderItemsSectionProps> = ({
       const { data: fallbackMatchesRaw, error: fallbackError } = await db.getItemCatalogByBin(
         clientId,
         defaultBin,
-        orderId
+        orderId,
+        destination,
+        isStandardBox ? true : null
       );
 
 

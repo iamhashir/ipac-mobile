@@ -268,7 +268,39 @@ const persistSet = async (key: string, value: string) => {
 const normalizeDestinationCode = (value: unknown): string =>
   String(value || '').replace(/[\r\n\t]+/g, '').trim().toUpperCase() || 'UNASSIGNED';
 
+
+// The RPC returns null for legacy orders. Managed orders use their own allocations,
+ // not a global client/category query. Only a not-yet-installed RPC may fall back.
+const getWarehouseOrderCatalog = async (
+  clientId: UUID, orderId?: UUID | null, query = '', mode: 'search' | 'item' | 'bin' = 'search',
+  destination?: string | null, standardBox?: boolean | null
+): Promise<{ managed: boolean; data: any[]; error: any }> => {
+  if (!orderId) return { managed: false, data: [], error: null };
+  const { data, error } = await supabase.rpc('search_warehouse_order_catalog', {
+    p_order_id: orderId, p_client_id: clientId, p_query: query.trim(), p_mode: mode,
+    p_destination: normalizeDestinationCode(destination), p_standard_box: standardBox ?? null,
+  });
+  if (error) {
+    if (error.code === 'PGRST202') return { managed: false, data: [], error: null };
+    return { managed: true, data: [], error };
+  }
+  if (data === null) return { managed: false, data: [], error: null };
+  if (!Array.isArray(data)) return { managed: true, data: [], error: { message: 'Invalid warehouse catalog response' } };
+  return { managed: true, data, error: null };
+};
+
+const mutateWarehousePackedItem = async (operation: 'add' | 'confirm' | 'set' | 'remove', options: { instanceId?: UUID; itemId?: UUID; rowId?: UUID; qty?: number }) => {
+  const { data, error } = await supabase.rpc('mutate_warehouse_packed_item', {
+    p_operation: operation, p_instance_id: options.instanceId ?? null,
+    p_item_id: options.itemId ?? null, p_row_id: options.rowId ?? null, p_qty: options.qty ?? null,
+  });
+  if (error?.code === 'PGRST202') return null;
+  if (error) return { data: null, error };
+  return data === null ? null : { data, error: null };
+};
+
 const baseDb = {
+  getWarehouseOrderCatalog,
   // Clear profile cache (useful when profile is updated)
   clearProfileCache: (userId?: string) => {
     if (userId) {
@@ -2006,8 +2038,11 @@ const baseDb = {
     clientId: UUID,
     orderId?: UUID | null,
     search?: string,
-    overrideCategoryId?: UUID | null
+    overrideCategoryId?: UUID | null,
+    destination?: string | null
   ) => {
+    const warehouse = await getWarehouseOrderCatalog(clientId, orderId, search ?? '', 'search', destination);
+    if (warehouse.managed) return { data: warehouse.data, error: warehouse.error };
     // If an instance-level category override is provided, bypass the order-level map
     let categoryIds: string[] = [];
     if (overrideCategoryId) {
@@ -2210,7 +2245,9 @@ const baseDb = {
   getItemCatalogByNumber: async (
     clientId: UUID,
     itemNumber: string,
-    orderId?: UUID | null
+    orderId?: UUID | null,
+    destination?: string | null,
+    standardBox?: boolean | null
   ) => {
 
     const normalizedItemNumber = String(itemNumber || '').trim();
@@ -2220,6 +2257,9 @@ const baseDb = {
         error: { message: 'Item number is required' },
       };
     }
+
+    const warehouse = await getWarehouseOrderCatalog(clientId, orderId, normalizedItemNumber, 'item', destination, standardBox);
+    if (warehouse.managed) return { data: warehouse.data, error: warehouse.error };
 
     const { data: mappedCategoryIds, error: categoryMapError } =
       await getMappedCategoryIdsForOrder(orderId);
@@ -2274,7 +2314,9 @@ const baseDb = {
   getItemCatalogByBin: async (
     clientId: UUID,
     defaultBin: string,
-    orderId?: UUID | null
+    orderId?: UUID | null,
+    destination?: string | null,
+    standardBox?: boolean | null
   ) => {
 
     const normalizedDefaultBin = String(defaultBin || '').trim();
@@ -2285,6 +2327,9 @@ const baseDb = {
         matchedColumn: null,
       };
     }
+
+    const warehouse = await getWarehouseOrderCatalog(clientId, orderId, normalizedDefaultBin, 'bin', destination, standardBox);
+    if (warehouse.managed) return { data: warehouse.data, error: warehouse.error, matchedColumn: 'default_bin' };
 
     const { data: mappedCategoryIds, error: categoryMapError } =
       await getMappedCategoryIdsForOrder(orderId);
@@ -2407,6 +2452,9 @@ const baseDb = {
         error: { message: 'Item number is required' },
       };
     }
+
+    const warehouse = await getWarehouseOrderCatalog(clientId, orderId, normalizedItemNumber, 'item');
+    if (warehouse.managed) return { data: warehouse.data[0] ?? null, error: warehouse.error };
 
     const { data: mappedCategoryIds, error: categoryMapError } =
       await getMappedCategoryIdsForOrder(orderId);
@@ -2684,6 +2732,9 @@ const baseDb = {
       };
     }
 
+    const managedMutation = await mutateWarehousePackedItem('add', { instanceId: targetInstanceId, itemId: maintenanceDbId, qty: parsedQty });
+    if (managedMutation) return managedMutation;
+
     // Look up any existing pkd_item on this instance BEFORE the cap, because confirming an
     // order-create shadow (is_confirmed=false) by re-assigning the same item adds the whole
     // row to confirmed packed_qty, not just parsedQty — the cap and the rollup must use that.
@@ -2850,6 +2901,8 @@ const baseDb = {
 
   unassignItemFromPackage: async (maintenancePackageItemId: UUID) => {
     try {
+      const managedMutation = await mutateWarehousePackedItem('remove', { rowId: maintenancePackageItemId });
+      if (managedMutation) return managedMutation;
       // 1. Get item details before deletion to know how much to decrement
       const { data: itemData, error: fetchError } = await supabase
         .from('pkd_item')
@@ -2895,6 +2948,8 @@ const baseDb = {
   // confirmed-packed). Bumps the items_db rollup once. The packed_qty trigger then
   // recomputes the allocation from confirmed items.
   confirmPackedItem: async (pkdItemId: UUID, quantity?: number) => {
+    const managedMutation = await mutateWarehousePackedItem('confirm', { rowId: pkdItemId, qty: quantity });
+    if (managedMutation) return managedMutation;
     const { data: pkd, error: fetchErr } = await supabase
       .from('pkd_item')
       .select('id, maintenance_db_id, pkg_instance_id, quantity, is_confirmed')
@@ -2961,6 +3016,8 @@ const baseDb = {
   // unconfirmed shadows. Caps the new qty at the destination allocation's remaining
   // headroom and keeps the global items_db rollup in step (confirmed rows only).
   updatePkdItemQuantity: async (pkdItemId: UUID, newQty: number) => {
+    const managedMutation = await mutateWarehousePackedItem('set', { rowId: pkdItemId, qty: newQty });
+    if (managedMutation) return managedMutation;
     const requested = Math.round(Number(newQty));
     if (!Number.isFinite(requested) || requested <= 0) {
       return { data: null, error: { message: 'Quantity must be a whole number greater than 0.' } };

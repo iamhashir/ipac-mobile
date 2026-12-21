@@ -21,4 +21,13 @@ export const getCatalogCache = (key: string): CatalogCacheEntry | undefined =>
 
 export const setCatalogCache = (key: string, entry: CatalogCacheEntry): void => {
   cache.set(key, entry);
+  if (cache.size > 200) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+};
+
+/** Invalidate every search for an order after a confirmed mutation. */
+export const clearCatalogCacheForOrder = (orderId: string): void => {
+  for (const key of cache.keys()) if (key.split('|')[1] === orderId) cache.delete(key);
 };

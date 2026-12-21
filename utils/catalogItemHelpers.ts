@@ -12,7 +12,7 @@ export const toFiniteNumberOrNull = (value: unknown): number | null => {
 
 export const getRemainingExpectedQty = (catalogItem: any): number | null => {
   const expectedQty = toFiniteNumberOrNull(catalogItem?.expected_qty);
-  if (expectedQty === null || expectedQty <= 0) return null;
+  if (expectedQty === null || (expectedQty <= 0 && catalogItem?.inventory_scope !== 'order')) return null;
 
   const packedQty = toFiniteNumberOrNull(catalogItem?.packed_qty) ?? 0;
   const remaining = Math.max(0, expectedQty - packedQty);

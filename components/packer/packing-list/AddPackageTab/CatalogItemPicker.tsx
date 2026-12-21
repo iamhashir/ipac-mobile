@@ -20,6 +20,8 @@ interface CatalogItem {
   packed_qty: number | null;
   warehouse_location: string | null;
   category_id: string | null;
+  inventory_scope?: 'order';
+  storage_label?: string | null;
 }
 
 interface AddedItem {
@@ -38,7 +40,7 @@ interface CatalogItemPickerProps {
 }
 
 const isFullyPacked = (item: CatalogItem) => {
-  if (item.expected_qty == null || item.expected_qty <= 0) return false;
+  if (item.expected_qty == null || (item.expected_qty <= 0 && item.inventory_scope !== 'order')) return false;
   return Number(item.packed_qty ?? 0) >= Number(item.expected_qty);
 };
 
@@ -94,7 +96,7 @@ export default function CatalogItemPicker({
   }, [search, loadItems]);
 
   const handleAddItem = (item: CatalogItem) => {
-    if (addedItems.find((a) => a.catalogItem.id === item.id)) return;
+    if (isFullyPacked(item) || addedItems.find((a) => a.catalogItem.id === item.id)) return;
     const rem = remainingQty(item);
     const defaultQty = rem != null ? Math.min(rem, 1) : 1;
     setAddedItems((prev) => [...prev, { catalogItem: item, quantity: defaultQty }]);
@@ -130,6 +132,13 @@ export default function CatalogItemPicker({
     setSaving(true);
     try {
       for (const { catalogItem, quantity } of addedItems) {
+        const raw = Number(qtyInputs[catalogItem.id] ?? quantity);
+        const remaining = remainingQty(catalogItem);
+        if (catalogItem.inventory_scope === 'order' && (!Number.isInteger(raw) || raw <= 0 || (remaining !== null && raw > remaining))) {
+          throw new Error(`Invalid quantity for ${catalogItem.item_num}. Remaining: ${remaining ?? 'unknown'}`);
+        }
+      }
+      for (const { catalogItem, quantity } of addedItems) {
         const { error } = await db.assignItemToPackage(
           catalogItem.id,
           orderPackageId,
@@ -137,6 +146,8 @@ export default function CatalogItemPicker({
           instanceId
         );
         if (error) throw new Error(error.message || 'Failed to add item to box');
+        // Do not retry an already confirmed row after a later item fails.
+        if (catalogItem.inventory_scope === 'order') setAddedItems(prev => prev.filter(a => a.catalogItem.id !== catalogItem.id));
       }
       // Primary item = first added (used for IPAC reference item_num)
       onItemsConfirmed(addedItems[0]?.catalogItem ?? null);
@@ -169,9 +180,9 @@ export default function CatalogItemPicker({
             <Text className="text-xs font-bold text-blue-800 mr-2">
               #{item.item_num ?? '—'}
             </Text>
-            {item.warehouse_location ? (
+            {(item.storage_label || item.warehouse_location) ? (
               <Text className="text-xs text-gray-500 bg-gray-100 px-1.5 py-0.5 rounded">
-                {item.warehouse_location}
+                {item.storage_label || item.warehouse_location}
               </Text>
             ) : null}
           </View>
