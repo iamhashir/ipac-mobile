@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 PACKAGE = "com.ipacoperationsapp.app"
 DUMP = "/sdcard/ipac-qa.xml"
-USERNAME = os.environ.pop("IPAC_QA_USERNAME", "")
+USERNAME = re.sub(r"\s", "", os.environ.pop("IPAC_QA_USERNAME", "").lower())
 PASSWORD = os.environ.pop("IPAC_QA_PASSWORD", "")
 stage = "configuration"
 
@@ -107,18 +107,40 @@ def search_catalog(query, previous, fixture):
 try:
     if not USERNAME or not PASSWORD:
         raise RuntimeError("Missing QA repository secrets")
-    stage = "Packer login"
+    stage = "Packer login form"
     ns = wait_for(lambda n: len(edit_fields(n)) >= 2 and find(n, "Sign In") is not None)
+    stage = "Packer username input"
     tap(edit_fields(ns)[0])
     type_text(USERNAME)
     ns = wait_for(lambda n: len(edit_fields(n)) >= 2)
+    if edit_fields(ns)[0].get("text", "") != USERNAME:
+        raise RuntimeError("Username input mismatch")
+    stage = "Packer password input"
     tap(edit_fields(ns)[1])
     type_text(PASSWORD)
     # Do not capture or upload screenshots/XML/logcat containing inputs.
     hide_keyboard()
-    ns = wait_for(lambda n: find(n, "Sign In") is not None)
+    ns = wait_for(lambda n: find(n, "Sign In") is not None and len(edit_fields(n)) >= 2)
+    typed_password = edit_fields(ns)[1].get("text", "")
+    # Android normally exposes password text as bullets rather than plaintext.
+    # Inspect only in memory; never print or upload the actual UI dump.
+    if typed_password and typed_password != PASSWORD and not (
+        len(typed_password) == len(PASSWORD) and (
+            all(c in "•●*" for c in typed_password) or
+            (typed_password[-1] == PASSWORD[-1] and all(c in "•●*" for c in typed_password[:-1]))
+        )
+    ):
+        raise RuntimeError("Password input mismatch")
+    stage = "Packer sign-in request and dashboard navigation"
     tap(find(ns, "Sign In"))
-    wait_for(lambda n: find(n, "Files to be processed") is not None, 120)
+    known_errors = ("Invalid login credentials", "Invalid username or password",
+                    "Please enter both username and password", "Authentication failed",
+                    "An unexpected error occurred")
+    ns = wait_for(lambda n: find(n, "Files to be processed") is not None or
+                  any(find(n, e, exact=False) is not None for e in known_errors), 120)
+    if find(ns, "Files to be processed") is None:
+        stage = "Packer sign-in rejected by application"
+        raise RuntimeError("Login rejected")
     print("PASS: authenticated packer dashboard opened.")
 
     stage = "warehouse QA catalog and QR decode"

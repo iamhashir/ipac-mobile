@@ -13,7 +13,22 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  auth-preflight:
+    name: Validate CI Packer credentials (before compiling)
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the app's Supabase authentication and Packer profile
+        env:
+          IPAC_QA_USERNAME: ${{ secrets.IPAC_QA_USERNAME }}
+          IPAC_QA_PASSWORD: ${{ secrets.IPAC_QA_PASSWORD }}
+        run: python3 scripts/qa-auth-preflight.py
+
   preview:
+    needs: auth-preflight
+    if: ${{ always() && !cancelled() && (needs.auth-preflight.result == 'success' || needs.auth-preflight.result == 'skipped') }}
     name: Build installable QA APK (no release)
     runs-on: ubuntu-latest
     timeout-minutes: 45
