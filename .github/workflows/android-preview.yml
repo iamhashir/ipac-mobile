@@ -45,6 +45,8 @@ jobs:
           exit 1
       - name: Install dependencies
         run: npm install
+      - name: Add read-only warehouse QA route (preview only)
+        run: cp scripts/qa/warehouse-catalog-screen.tsx.template 'app/(packer)/qa-catalog.tsx'
       - name: Assemble QA APK
         working-directory: android
         run: |
@@ -59,10 +61,11 @@ jobs:
           retention-days: 7
 
   emulator-smoke:
-    name: Install and open the QA APK on Android emulator
+    name: Authenticated Packer search on Android emulator
+    if: github.event.pull_request.head.repo.full_name == github.repository
     needs: preview
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -78,12 +81,17 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Android emulator launch and login screen smoke test
+      - name: Android emulator installation, Packer login and warehouse catalog QA
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        env:
+          IPAC_QA_USERNAME: ${{ secrets.IPAC_QA_USERNAME }}
+          IPAC_QA_PASSWORD: ${{ secrets.IPAC_QA_PASSWORD }}
         with:
           api-level: 34
           target: google_apis
           arch: x86_64
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: bash scripts/qa-android-smoke.sh qa-apk/app-release.apk
+          script: |
+            bash scripts/qa-android-smoke.sh qa-apk/app-release.apk
+            python3 scripts/qa-android-e2e.py

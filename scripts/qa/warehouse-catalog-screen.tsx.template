@@ -1,0 +1,117 @@
+// Copied into app/(packer)/qa-catalog.tsx by the PR-only QA workflow.
+// Not shipped by the production Android release workflow. No writes to order,
+// attendance or packing tables; the authenticated packer layout still applies.
+import React, { useEffect, useState } from 'react';
+import { SafeAreaView, Text, View, TouchableOpacity, ActivityIndicator } from 'react-native';
+import { db, supabase } from '../../utils/api/supabase';
+import CatalogBrowserModal from '../../components/packer/packing-list/section_01_packing_info/items/CatalogBrowserModal';
+import { getRemainingExpectedQty } from '../../utils/catalogItemHelpers';
+import { parseScannedItemNumber, parseScannedDefaultBin } from '../../utils/warehouseQrParser';
+
+type Fixture = { orderId: string; clientId: string; itemNumber: string; bin: string; descriptionQuery: string; remaining: number };
+const ensure = (condition: unknown, code: string) => { if (!condition) throw new Error(code); };
+const sameItem = (a: any, id: string) => String(a?.id) === id;
+const NO_REAL_BOX = '00000000-0000-0000-0000-000000000000';
+
+async function verifyWarehouseCatalog(): Promise<Fixture> {
+  // This environment has one warehouse-import-managed order. Fail closed if
+  // ambiguous instead of selecting or changing an unrelated customer project.
+  const { data: source, error: sourceError } = await supabase.from('order_warehouse_items')
+    .select('order_id,items_db_id,source_qty').limit(1000);
+  ensure(!sourceError && source?.length && source.length < 1000, 'SOURCE_READ');
+  const rows = source || [];
+  const orders = [...new Set(rows.map((r: any) => String(r.order_id)))];
+  ensure(orders.length === 1, 'MANAGED_ORDER_AMBIGUOUS');
+  const orderId = orders[0];
+  const order = await db.getOrderById(orderId);
+  const clientId = String(order.data?.client_id || '');
+  ensure(!order.error && clientId, 'ORDER_READ');
+  const expected = new Map<string, number>();
+  for (const row of rows) {
+    const id = String(row.items_db_id);
+    expected.set(id, (expected.get(id) || 0) + Number(row.source_qty));
+  }
+  const regular = await db.getUnassignedCatalogItems(clientId, orderId, '', null, 'UNASSIGNED');
+  const standard = await db.getWarehouseOrderCatalog(clientId, orderId, '', 'search', 'UNASSIGNED', true);
+  ensure(!regular.error && standard.managed && !standard.error, 'CATALOG_READ');
+  const items: any[] = regular.data || [];
+  for (const pool of [items, standard.data]) {
+    const byId = new Map(pool.map((x: any) => [String(x.id), x]));
+    for (const [id, quantity] of expected) {
+      const item: any = byId.get(id);
+      ensure(item && item.inventory_scope === 'order' && Number(item.expected_qty) === quantity &&
+        item.allocation_destination === 'UNASSIGNED' && Array.isArray(item.storage_locations) &&
+        item.storage_locations.length > 0, 'ALLOCATION_MISMATCH');
+    }
+  }
+  // Select a searchable, available, preferably uncategorized record without
+  // committing business data or printing actual item references in CI logs.
+  const candidates = items.filter((x: any) => expected.has(String(x.id)) && /^[A-Za-z0-9]+$/.test(String(x.item_num)) &&
+    Number(getRemainingExpectedQty(x)) > 0 && x.storage_locations?.length > 0)
+    .sort((a: any, b: any) => Number(a.category_id != null) - Number(b.category_id != null));
+  let fixture: Fixture | undefined;
+  for (const item of candidates) {
+    const itemNumber = String(item.item_num);
+    const bin = String(item.storage_locations[0]?.default_bin || '');
+    const description = String(item.description || '');
+    const descriptionQueries = description.match(/[A-Za-z]{3,}(?: [A-Za-z]{3,}){1,3}/g) || [];
+    const searchCount = (query: string) => items.filter(x =>
+      [x.item_num, x.reference, x.description, x.storage_label].some(field =>
+        String(field || '').toLowerCase().includes(query.toLowerCase()))).length;
+    const uniqueQuery = descriptionQueries.find((query: string) => searchCount(query) === 1);
+    if (!uniqueQuery || !/^[A-Za-z0-9-]+$/.test(bin) || searchCount(itemNumber) !== 1 || searchCount(bin) !== 1) continue;
+    const binMatches = items.filter(x => (x.storage_locations || []).some((l: any) =>
+      String(l.default_bin).toUpperCase() === bin.toUpperCase()));
+    if (binMatches.length !== 1) continue;
+    const rawQr = itemNumber + '-' + bin;
+    const qrItem = parseScannedItemNumber(rawQr);
+    const qrBin = parseScannedDefaultBin(rawQr);
+    ensure(qrItem === itemNumber && qrBin === bin, 'QR_DECODE');
+    const byNumber = await db.getItemCatalogByNumber(clientId, qrItem!, orderId, 'UNASSIGNED', true);
+    const byBin = await db.getItemCatalogByBin(clientId, qrBin!, orderId, 'UNASSIGNED', true);
+    const byDesc = await db.getUnassignedCatalogItems(clientId, orderId, uniqueQuery, null, 'UNASSIGNED');
+    const legacyEntry = await db.getMaintenanceCatalogItemByItemNumber(clientId, itemNumber, orderId);
+    const id = String(item.id);
+    ensure(!byNumber.error && byNumber.data?.length === 1 && sameItem(byNumber.data[0], id), 'QR_ITEM_LOOKUP');
+    ensure(!byBin.error && byBin.data?.some((x: any) => sameItem(x, id)), 'QR_BIN_LOOKUP');
+    ensure(!byDesc.error && byDesc.data?.some((x: any) => sameItem(x, id)), 'DESCRIPTION_LOOKUP');
+    ensure(!legacyEntry.error && sameItem(legacyEntry.data, id), 'MAINTENANCE_ENTRY_LOOKUP');
+    fixture = { orderId, clientId, itemNumber, bin, descriptionQuery: uniqueQuery, remaining: Number(getRemainingExpectedQty(item)) };
+    break;
+  }
+  ensure(fixture, 'NO_UNIQUE_TEST_FIXTURE');
+  const zero = items.find((x: any) => expected.has(String(x.id)) && Number(x.expected_qty) === 0);
+  if (zero) ensure(getRemainingExpectedQty(zero) === 0, 'ZERO_REMAINING');
+  return fixture!;
+}
+
+export default function WarehouseCatalogQAScreen() {
+  const [fixture, setFixture] = useState<Fixture>();
+  const [error, setError] = useState('');
+  const [mode, setMode] = useState<'standard' | 'regular' | null>(null);
+  useEffect(() => {
+    let alive = true;
+    verifyWarehouseCatalog().then(f => { if (alive) setFixture(f); }).catch(e => {
+      // Never render database errors or account details in runner diagnostics.
+      if (alive) setError(/^[A-Z_]+$/.test(String(e?.message)) ? e.message : 'UNEXPECTED_ERROR');
+    });
+    return () => { alive = false; };
+  }, []);
+  return <SafeAreaView style={{flex: 1, backgroundColor: 'white', padding: 18}}>
+    <Text style={{fontSize: 22, fontWeight: 'bold'}}>QA Warehouse Catalog</Text>
+    {error ? <Text>QA_FAIL={error}</Text> : !fixture ? <ActivityIndicator /> : <>
+      <Text>QA_RESULT=PASS</Text>
+      <Text>QA_ITEM={fixture.itemNumber}</Text>
+      <Text>QA_BIN={fixture.bin}</Text>
+      <Text>QA_DESCRIPTION={fixture.descriptionQuery}</Text>
+      <Text>QA_REMAINING={fixture.remaining}</Text>
+      <TouchableOpacity accessibilityRole="button" onPress={() => setMode('standard')}
+        style={{padding:16,marginTop:16,backgroundColor:'#dbeafe'}}><Text>QA Open Standard Catalog</Text></TouchableOpacity>
+      <TouchableOpacity accessibilityRole="button" onPress={() => setMode('regular')}
+        style={{padding:16,marginTop:16,backgroundColor:'#dbeafe'}}><Text>QA Open Regular Catalog</Text></TouchableOpacity>
+      <CatalogBrowserModal visible={mode !== null} onClose={() => setMode(null)} clientId={fixture.clientId}
+        orderId={fixture.orderId} destination="UNASSIGNED" orderPackageId={NO_REAL_BOX}
+        isStandardBox={mode === 'standard'} onAssigned={() => setError('UNEXPECTED_ASSIGNMENT')} />
+    </>}
+  </SafeAreaView>;
+}
