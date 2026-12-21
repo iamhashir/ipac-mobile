@@ -1,0 +1,59 @@
+name: Android PR verification
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    name: Build installable QA APK (no release)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: Install required NDK
+        shell: bash
+        run: |
+          sdkmanager --licenses < /dev/null || true
+          sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          for attempt in 1 2 3; do
+            if sdkmanager --install "ndk;27.1.12297006"; then
+              exit 0
+            fi
+            rm -rf "${sdk_root}/.temp" "${sdk_root}/ndk/27.1.12297006"
+            sleep 10
+          done
+          exit 1
+      - name: Install dependencies
+        run: npm install
+      - name: Assemble QA APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+      - name: Store QA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipac-mobile-qa-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
