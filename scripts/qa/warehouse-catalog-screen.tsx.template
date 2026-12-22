@@ -1,8 +1,9 @@
 // Copied into app/(packer)/qa-catalog.tsx by the PR-only QA workflow.
 // Not shipped by the production Android release workflow. No writes to order,
 // attendance or packing tables; the authenticated packer layout still applies.
-import React, { useEffect, useState } from 'react';
-import { SafeAreaView, Text, View, TouchableOpacity, ActivityIndicator } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { SafeAreaView, Text, View, TouchableOpacity, ActivityIndicator, Modal } from 'react-native';
+import { CameraView, useCameraPermissions } from 'expo-camera';
 import { db, supabase } from '../../utils/api/supabase';
 import CatalogBrowserModal from '../../components/packer/packing-list/section_01_packing_info/items/CatalogBrowserModal';
 import { getRemainingExpectedQty } from '../../utils/catalogItemHelpers';
@@ -89,6 +90,41 @@ export default function WarehouseCatalogQAScreen() {
   const [fixture, setFixture] = useState<Fixture>();
   const [error, setError] = useState('');
   const [mode, setMode] = useState<'standard' | 'regular' | null>(null);
+  const [cameraVisible, setCameraVisible] = useState(false);
+  const [cameraResult, setCameraResult] = useState('NOT_TESTED');
+  const cameraBusy = useRef(false);
+  const [permissions, requestPermission] = useCameraPermissions();
+
+  const openCamera = async () => {
+    if (!fixture || cameraBusy.current) return;
+    try {
+      const granted = permissions?.granted || (await requestPermission()).granted;
+      if (!granted) { setCameraResult('FAIL_PERMISSION'); return; }
+      setCameraResult('NOT_TESTED');
+      setCameraVisible(true);
+    } catch { setCameraResult('FAIL_PERMISSION'); }
+  };
+
+  const verifyPhysicalQR = async ({ data }: { data: string }) => {
+    if (!fixture || cameraBusy.current) return;
+    cameraBusy.current = true;
+    setCameraVisible(false);
+    setCameraResult('CHECKING');
+    try {
+      const itemNumber = parseScannedItemNumber(data);
+      const bin = parseScannedDefaultBin(data);
+      ensure(itemNumber === fixture.itemNumber && bin === fixture.bin, 'QR_MISMATCH');
+      const byNumber = await db.getItemCatalogByNumber(fixture.clientId, itemNumber!, fixture.orderId, 'UNASSIGNED', true);
+      const byBin = await db.getItemCatalogByBin(fixture.clientId, bin!, fixture.orderId, 'UNASSIGNED', true);
+      const item = byNumber.data?.[0];
+      ensure(!byNumber.error && byNumber.data?.length === 1 && item &&
+        !byBin.error && byBin.data?.some((x: any) => sameItem(x, String(item.id))), 'QR_LOOKUP');
+      setCameraResult('PASS');
+    } catch (e: any) {
+      const code = String(e?.message);
+      setCameraResult(code === 'QR_MISMATCH' || code === 'QR_LOOKUP' ? 'FAIL_' + code : 'FAIL_CAMERA');
+    } finally { cameraBusy.current = false; }
+  };
   useEffect(() => {
     let alive = true;
     verifyWarehouseCatalog().then(f => { if (alive) setFixture(f); }).catch(e => {
@@ -109,9 +145,24 @@ export default function WarehouseCatalogQAScreen() {
         style={{padding:16,marginTop:16,backgroundColor:'#dbeafe'}}><Text>QA Open Standard Catalog</Text></TouchableOpacity>
       <TouchableOpacity accessibilityRole="button" onPress={() => setMode('regular')}
         style={{padding:16,marginTop:16,backgroundColor:'#dbeafe'}}><Text>QA Open Regular Catalog</Text></TouchableOpacity>
+      <TouchableOpacity accessibilityRole="button" disabled={cameraResult === 'CHECKING'} onPress={openCamera}
+        style={{padding:14,marginTop:12,backgroundColor:'#dcfce7'}}><Text>QA Test Physical QR Camera</Text></TouchableOpacity>
+      <Text>QA_CAMERA={cameraResult}</Text>
+      <Modal visible={cameraVisible} animationType="slide" onRequestClose={() => setCameraVisible(false)}>
+        <SafeAreaView style={{flex:1,backgroundColor:'black'}}>
+          <View style={{padding:12,backgroundColor:'#111827'}}>
+            <Text style={{color:'white',fontWeight:'bold'}}>Scan the matching item-bin QR</Text>
+            <Text style={{color:'white'}}>{fixture.itemNumber}-{fixture.bin}</Text>
+            <TouchableOpacity accessibilityRole="button" onPress={() => setCameraVisible(false)} style={{padding:10}}><Text style={{color:'white'}}>Close</Text></TouchableOpacity>
+          </View>
+          {cameraVisible && <CameraView style={{flex:1}} facing="back"
+            barcodeScannerSettings={{barcodeTypes:['qr','code128','code39','ean13','ean8','upc_a','upc_e']}}
+            onBarcodeScanned={verifyPhysicalQR} />}
+        </SafeAreaView>
+      </Modal>
       <CatalogBrowserModal visible={mode !== null} onClose={() => setMode(null)} clientId={fixture.clientId}
         orderId={fixture.orderId} destination="UNASSIGNED" orderPackageId={NO_REAL_BOX}
-        isStandardBox={mode === 'standard'} onAssigned={() => setError('UNEXPECTED_ASSIGNMENT')} />
+        readOnly isStandardBox={mode === 'standard'} onAssigned={() => setError('UNEXPECTED_ASSIGNMENT')} />
     </>}
   </SafeAreaView>;
 }

@@ -7,7 +7,7 @@ import subprocess
 import time
 import xml.etree.ElementTree as ET
 
-PACKAGE = "com.ipacoperationsapp.app"
+PACKAGE = "com.ipacoperationsapp.app.qa"
 DUMP = "/sdcard/ipac-qa.xml"
 USERNAME = re.sub(r"\s", "", os.environ.pop("IPAC_QA_USERNAME", "").lower())
 PASSWORD = os.environ.pop("IPAC_QA_PASSWORD", "")
@@ -145,7 +145,7 @@ try:
 
     stage = "warehouse QA catalog and QR decode"
     if not shell("am start -W -a android.intent.action.VIEW -d " +
-                 shlex.quote("ipac-operations-app://qa-catalog") + " -p " + PACKAGE, 30):
+                 shlex.quote("ipac-operations-app-qa://qa-catalog") + " -p " + PACKAGE, 30):
         raise RuntimeError("QA route could not be opened")
     ns = wait_for(lambda n: find(n, "QA_RESULT=PASS") is not None
                   or find(n, "QA_FAIL=", exact=False) is not None, 150)
@@ -177,6 +177,6 @@ except Exception:
     print("::error::QA failed during " + stage + ". Sensitive UI state and credentials were not logged.")
     raise SystemExit(1)
 finally:
-    # Fresh ephemeral device: delete the locally stored test session and XML.
+    # Clear only the isolated QA application's local session, never the production app.
     shell("rm -f " + DUMP + " /sdcard/ipac-qa-login.xml")
     shell("pm clear " + PACKAGE)

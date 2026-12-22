@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 apk="${1:?Path to the QA APK is required}"
-package="com.ipacoperationsapp.app"
+package="com.ipacoperationsapp.app.qa"
 
 adb wait-for-device
 adb install -r "$apk"
 adb shell pm path "$package" | grep -q '^package:'
-adb shell am start -W -n "$package/.MainActivity"
+adb shell am start -W -n "$package/com.ipacoperationsapp.app.MainActivity"
 
 # Fresh installation only. No credentials, packer sessions or production
 # writes are used in this smoke test. Wait for the real login form to render.

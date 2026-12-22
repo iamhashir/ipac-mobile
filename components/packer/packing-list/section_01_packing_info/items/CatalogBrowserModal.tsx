@@ -17,6 +17,8 @@ interface CatalogBrowserModalProps {
   destination?: string | null;
   /** Standard box: draw items from the destination allocation pool, not the full catalog. */
   isStandardBox?: boolean;
+  /** Prevent assignment and allocation requests in the QA catalog viewer. */
+  readOnly?: boolean;
 }
 
 const AnimatedItemRow = ({
@@ -220,7 +222,8 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   orderPkgInstanceId = null,
   onAssigned,
   destination,
-  isStandardBox = false
+  isStandardBox = false,
+  readOnly = false
 }) => {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -429,6 +432,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   }, [items, destination, isStandardBox, searchQuery]);
 
   const handleSendRequest = async (delta: number, reason: string) => {
+    if (readOnly) return;
     const target = requestItem ?? selectedItem;
     if (!target) return;
     setRequestSubmitting(true);
@@ -458,6 +462,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   };
 
   const handleAssignItem = async (itemId: string, quantity: number) => {
+    if (readOnly) return;
     try {
       setAssigningId(itemId);
       const { error } = await db.assignItemToPackage(
@@ -487,6 +492,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   };
 
   const openQuantityModal = (item: any) => {
+    if (readOnly) return;
     if (isCatalogItemFullyPacked(item)) {
       Alert.alert('All Packed', 'This item is already fully packed and cannot be assigned again.');
       return;
@@ -502,7 +508,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   };
 
   const confirmAssignSelectedItem = async () => {
-    if (!selectedItem) return;
+    if (readOnly || !selectedItem) return;
 
     if (isCatalogItemFullyPacked(selectedItem)) {
       Alert.alert('All Packed', 'This item is already fully packed and cannot be assigned again.');
@@ -531,7 +537,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
         item={item}
         assigningId={assigningId}
         openQuantityModal={openQuantityModal}
-        openPackedInfoModal={(item, locations) => setPackedInfoModal({ visible: true, item, locations })}
+        openPackedInfoModal={(item, locations) => { if (!readOnly) setPackedInfoModal({ visible: true, item, locations }); }}
         destination={destination || null}
         allocationMode={isStandardBox}
       />
