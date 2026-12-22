@@ -3,7 +3,7 @@ import { View, Text, TouchableOpacity, ActivityIndicator, Modal, FlatList, TextI
 import { X, Search, Package, Plus } from 'lucide-react-native';
 import { db } from '../../../../../utils/api/supabase';
 import RequestMoreModal from './RequestMoreModal';
-import { getCatalogCache, setCatalogCache } from '../../../../../utils/cache/catalogCache';
+import { getCatalogCache, setCatalogCache, clearCatalogCacheForOrder } from '../../../../../utils/cache/catalogCache';
 import { getRemainingExpectedQty, isCatalogItemFullyPacked } from '../../../../../utils/catalogItemHelpers';
 
 interface CatalogBrowserModalProps {
@@ -17,6 +17,8 @@ interface CatalogBrowserModalProps {
   destination?: string | null;
   /** Standard box: draw items from the destination allocation pool, not the full catalog. */
   isStandardBox?: boolean;
+  /** Prevent assignment and allocation requests in the QA catalog viewer. */
+  readOnly?: boolean;
 }
 
 const AnimatedItemRow = ({
@@ -47,10 +49,11 @@ const AnimatedItemRow = ({
 
   // In allocation mode every listed item already belongs to this box's destination, so it is
   // a match by construction; otherwise fall back to the (legacy) warehouse_location compare.
-  const isMatch = allocationMode
+  const managed = item.inventory_scope === 'order';
+  const isMatch = (allocationMode || managed)
     ? !isFullyPacked
     : !isFullyPacked && hasDest && hasLoc && locLower === destLower;
-  const isDiffLoc = allocationMode
+  const isDiffLoc = (allocationMode || managed)
     ? false
     : !isFullyPacked && hasDest && locLower !== destLower;
 
@@ -163,7 +166,7 @@ const AnimatedItemRow = ({
             <View className="ml-2 bg-blue-100 border border-blue-200 px-1.5 py-0.5 rounded flex-row items-center">
               <View className="w-1.5 h-1.5 rounded-full bg-blue-500 mr-1" />
               <Text className="text-blue-800 text-[10px] font-bold" numberOfLines={1}>
-                {packedLocations.length > 0 ? `IN ${Array.from(new Set(packedLocations)).join(', ')}`.toUpperCase() : 'PACKED'}
+                {managed && Number(item.expected_qty) === 0 ? 'NO QTY' : packedLocations.length > 0 ? `IN ${Array.from(new Set(packedLocations)).join(', ')}`.toUpperCase() : 'PACKED'}
               </Text>
             </View>
           )}
@@ -187,7 +190,9 @@ const AnimatedItemRow = ({
           {!isFullyPacked && (
             <Text><Text className="font-medium text-gray-500">Rem:</Text> {remainingQty} / {defaultQty}{"  "}</Text>
           )}
-          <Text className="font-medium text-gray-500">Loc:</Text> {item.warehouse_location || "—"}
+          {managed ? (
+            <Text><Text className="font-medium text-gray-500">Packed:</Text> {item.packed_qty ?? 0} / {defaultQty}{"  "}<Text className="font-medium text-gray-500">Storage:</Text> {item.storage_label || "—"}</Text>
+          ) : <Text><Text className="font-medium text-gray-500">Loc:</Text> {item.warehouse_location || "—"}</Text>}
           {item.ipac_comments ? (
             <Text className="italic text-orange-600">{"  "}• {item.ipac_comments}</Text>
           ) : null}
@@ -217,7 +222,8 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   orderPkgInstanceId = null,
   onAssigned,
   destination,
-  isStandardBox = false
+  isStandardBox = false,
+  readOnly = false
 }) => {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
@@ -236,7 +242,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   const selectedItemStatus = useMemo(() => {
     if (!selectedItem) return 'none';
     // Allocation-pool items are all for this destination -> always a match.
-    if (isStandardBox) return 'match';
+    if (isStandardBox || selectedItem.inventory_scope === 'order') return 'match';
     if (!destination) return 'none';
     const destLower = destination.toLowerCase();
     const locLower = selectedItem.warehouse_location?.toLowerCase();
@@ -247,8 +253,10 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
     return 'match';
   }, [selectedItem, destination, isStandardBox]);
 
+  const loadSequence = React.useRef(0);
   const loadItems = useCallback(async (currentSearch?: string) => {
     if (!visible || !clientId) return;
+    const seq = ++loadSequence.current;
 
     // Stale-while-revalidate: paint the cached list instantly on reopen (the catalog
     // re-fetches on every open), then refresh in the background so it stays fresh.
@@ -262,10 +270,22 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
       setLoading(true);
     }
     try {
+      if (isStandardBox) {
+        const warehouse = await db.getWarehouseOrderCatalog(clientId, orderId, currentSearch ?? '', 'search', destination, true);
+        if (seq !== loadSequence.current) return;
+        if (warehouse.managed) {
+          if (warehouse.error) throw warehouse.error;
+          setItems(warehouse.data);
+          setHiddenPackedCount(0);
+          setCatalogCache(cacheKey, { items: warehouse.data, hiddenPackedCount: 0 });
+          return;
+        }
+      }
       // Standard boxes draw from the destination's allocation pool (only the items meant for
       // this order + destination). The pool is small, so search is applied client-side.
       if (isStandardBox && destination) {
         const { data, error } = await db.getStandardBoxAllocationItems(orderId, destination);
+        if (seq !== loadSequence.current) return;
         if (error) {
           console.error('Error fetching allocation pool:', error);
           Alert.alert('Error', 'Failed to load destination items');
@@ -288,17 +308,21 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
         return;
       }
 
-      const { data, error } = await db.getUnassignedCatalogItems(clientId, orderId, currentSearch);
+      const { data, error } = await db.getUnassignedCatalogItems(clientId, orderId, currentSearch, undefined, destination);
+      if (seq !== loadSequence.current) return;
       if (error) {
         console.error('Error fetching catalog items:', error);
+        setItems([]);
+        setHiddenPackedCount(0);
         Alert.alert('Error', 'Failed to load catalog items');
       } else {
         let catalogItems = data || [];
 
         // Overlay this box destination's allocation qty (the order plan) so the card shows
         // expected/packed for THIS destination (e.g. 2 for AIN), not the global items_db rollup.
-        if (destination && catalogItems.length > 0) {
+        if (destination && catalogItems.length > 0 && catalogItems[0]?.inventory_scope !== 'order') {
           const { data: allocs } = await db.getOrderAllocationsForDestination(orderId, destination);
+          if (seq !== loadSequence.current) return;
           if (allocs && allocs.length > 0) {
             const allocByItem = new Map<string, { expected: number; packed: number }>();
             allocs.forEach((a: any) =>
@@ -331,9 +355,14 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
         }
       }
     } catch (e) {
-      console.error('Unexpected error loading catalog items:', e);
+      if (seq === loadSequence.current) {
+        console.error('Unexpected error loading catalog items:', e);
+        setItems([]);
+        setHiddenPackedCount(0);
+        Alert.alert('Error', 'Failed to load catalog items');
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSequence.current) setLoading(false);
     }
   }, [visible, clientId, orderId, isStandardBox, destination]);
 
@@ -372,7 +401,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
       const q = searchQuery.trim().toLowerCase();
       if (q) {
         base = items.filter((item) =>
-          [item.description, item.item_num, item.reference].some((field) =>
+          [item.description, item.item_num, item.reference, item.storage_label].some((field) =>
             String(field || '').toLowerCase().includes(q),
           ),
         );
@@ -403,6 +432,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   }, [items, destination, isStandardBox, searchQuery]);
 
   const handleSendRequest = async (delta: number, reason: string) => {
+    if (readOnly) return;
     const target = requestItem ?? selectedItem;
     if (!target) return;
     setRequestSubmitting(true);
@@ -432,6 +462,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   };
 
   const handleAssignItem = async (itemId: string, quantity: number) => {
+    if (readOnly) return;
     try {
       setAssigningId(itemId);
       const { error } = await db.assignItemToPackage(
@@ -447,7 +478,8 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
       } else {
         setSelectedItem(null);
         setQuantityInput('1');
-        // Success
+        // Success: invalidate all cached searches for this order.
+        clearCatalogCacheForOrder(orderId);
         onAssigned();
         onClose();
       }
@@ -460,6 +492,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   };
 
   const openQuantityModal = (item: any) => {
+    if (readOnly) return;
     if (isCatalogItemFullyPacked(item)) {
       Alert.alert('All Packed', 'This item is already fully packed and cannot be assigned again.');
       return;
@@ -475,7 +508,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
   };
 
   const confirmAssignSelectedItem = async () => {
-    if (!selectedItem) return;
+    if (readOnly || !selectedItem) return;
 
     if (isCatalogItemFullyPacked(selectedItem)) {
       Alert.alert('All Packed', 'This item is already fully packed and cannot be assigned again.');
@@ -484,7 +517,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
 
     const qty = Number(quantityInput);
 
-    if (!Number.isFinite(qty) || qty <= 0) {
+    if (!Number.isFinite(qty) || qty <= 0 || (selectedItem.inventory_scope === 'order' && !Number.isInteger(qty))) {
       Alert.alert('Validation', 'Please enter a quantity greater than 0.');
       return;
     }
@@ -504,7 +537,7 @@ const CatalogBrowserModal: React.FC<CatalogBrowserModalProps> = ({
         item={item}
         assigningId={assigningId}
         openQuantityModal={openQuantityModal}
-        openPackedInfoModal={(item, locations) => setPackedInfoModal({ visible: true, item, locations })}
+        openPackedInfoModal={(item, locations) => { if (!readOnly) setPackedInfoModal({ visible: true, item, locations }); }}
         destination={destination || null}
         allocationMode={isStandardBox}
       />

@@ -9,6 +9,7 @@ import { Inbox, Trash2, Plus, RefreshCw, FileText, Printer, Eye, ScanQrCode, X, 
 import QRCode from 'react-native-qrcode-svg';
 import { db } from '../../../../../utils/api/supabase';
 import { buildPortalScanUrl } from '../../../../../utils/portalUrl';
+import { parseScannedItemNumber, parseScannedDefaultBin } from '../../../../../utils/warehouseQrParser';
 import { getRemainingExpectedQty, isCatalogItemFullyPacked } from '../../../../../utils/catalogItemHelpers';
 import QtyAllocationModal from './QtyAllocationModal';
 import CatalogBrowserModal from './CatalogBrowserModal';
@@ -70,27 +71,6 @@ const loadBrotherPrintModule = (): BrotherPrintModule | null => {
   } catch {
     return null;
   }
-};
-
-const parseScannedItemNumber = (rawCode: string): string | null => {
-  const normalized = String(rawCode || '').trim();
-  if (!normalized) return null;
-
-  const firstSegment = normalized.split('-')[0]?.trim() || '';
-  const cleaned = firstSegment.replace(/\s+/g, '');
-  return cleaned || null;
-};
-
-const parseScannedDefaultBin = (rawCode: string): string | null => {
-  const normalized = String(rawCode || '').trim();
-  if (!normalized) return null;
-
-  const segments = normalized.split('-');
-  if (segments.length < 2) return null;
-
-  const fallbackSegment = segments.slice(1).join('-').trim();
-  const cleaned = fallbackSegment.replace(/\s+/g, '');
-  return cleaned || null;
 };
 
 const OrderItemsSection: React.FC<OrderItemsSectionProps> = ({
@@ -650,7 +630,9 @@ const OrderItemsSection: React.FC<OrderItemsSectionProps> = ({
     const { data: catalogItems, error } = await db.getItemCatalogByNumber(
       clientId,
       itemNumber,
-      orderId
+      orderId,
+      destination,
+      isStandardBox ? true : null
     );
 
 
@@ -682,7 +664,9 @@ const OrderItemsSection: React.FC<OrderItemsSectionProps> = ({
       const { data: fallbackMatchesRaw, error: fallbackError } = await db.getItemCatalogByBin(
         clientId,
         defaultBin,
-        orderId
+        orderId,
+        destination,
+        isStandardBox ? true : null
       );
 
 
